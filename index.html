@@ -106,6 +106,10 @@ input[type=text]:focus{border-color:#1D9E75;box-shadow:0 0 0 2px rgba(93,202,165
 .set-row > span{flex:1;min-width:0}
 label.set-row{flex-wrap:nowrap;cursor:pointer}
 #teacher-status{font-size:13px;color:#555;margin-top:2px}
+#class-list{list-style:none;margin:6px 0;padding:0;display:grid;gap:6px}
+#class-list li{display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid #ddd;border-radius:8px;background:#fff}
+#class-list .class-name{flex:1;font-weight:600;overflow-wrap:anywhere}
+#send-class{font-size:13px;padding:7px 10px;border-radius:8px;border:1px solid #ccc;background:#fff;color:#1a1a1a;max-width:220px}
 /* Class QR code scanner */
 #scanner{position:fixed;inset:0;z-index:10000;background:#000;display:flex;flex-direction:column}
 #scanner[hidden]{display:none}
@@ -175,6 +179,7 @@ label.set-row{flex-wrap:nowrap;cursor:pointer}
     <button class="btn btn-purple" onclick="copyText()">&#128203; Copy text</button>
     <button class="btn btn-purple" onclick="copyTextAndReport()">&#128203; Copy + report</button>
     <button class="btn btn-blue" onclick="downloadCSV()">&#8595; Download report</button>
+    <select id="send-class" aria-label="My class" onchange="chooseSendClass(this.value)" hidden></select>
     <button class="btn btn-green" id="send-teacher-btn" type="button" onclick="sendToTeacher()" hidden>&#128228; Send to teacher</button>
     <span class="btn-divider"></span>
     <button class="btn" id="pause-btn" onclick="togglePause()">&#9646;&#9646; Pause session</button>
@@ -256,13 +261,13 @@ label.set-row{flex-wrap:nowrap;cursor:pointer}
       </label>
       <div class="set-row set-teacher">
         <div style="flex:1;min-width:0">
-          <strong>Send to teacher</strong>
-          <div id="teacher-status">Not connected</div>
-          <small>Uses the same class QR code as PagePal.</small>
+          <strong id="classes-label">Classes on this device</strong>
+          <div id="teacher-status">No classes yet. Add one to send work to a teacher.</div>
+          <ul id="class-list" aria-labelledby="classes-label"></ul>
+          <small>Uses the same class QR codes as PagePal. Shared iPads can keep several classes; students choose theirs when they send.</small>
           <small><a href="https://evandevon.github.io/classroom_inbox/" target="_blank" rel="noopener">For teachers: set up Classroom Inbox and make class QR codes</a></small>
         </div>
-        <button class="btn btn-green" id="connect-teacher-btn" type="button" onclick="openTeacherScanner()">&#128247; Connect to my teacher</button>
-        <button class="btn btn-red" id="disconnect-teacher-btn" type="button" onclick="disconnectTeacher()" hidden>Disconnect</button>
+        <button class="btn btn-green" id="connect-teacher-btn" type="button" onclick="openTeacherScanner()">&#128247; Add a class</button>
       </div>
     </div>
   </div>
@@ -5803,6 +5808,8 @@ function clearAll() {
   if (!confirm('Start a new session? This will clear the writing and reset all stats.')) return;
   if (typeof dictating !== 'undefined' && dictating) abortDictation();
   editor.innerHTML = '';
+  sendClassKey = ''; // the next student chooses their own class
+  if (typeof renderTeacher === 'function') renderTeacher();
   sess.log = []; sess.spellCount = 0; sess.events = [];
   verifiedWords.clear(); rejectedWords.clear(); pendingWords.clear();
   sess.start = null; clearInterval(sess.timer); sess.timer = null;
@@ -6383,7 +6390,9 @@ if (micBtn) {
 //   js/qr-scan.js  makeDetector, scanQr
 //
 // The connection is stored where PagePal keeps it, localStorage
-// ['pagepal.settings'].teacher = {name, url, secret}. Both apps are on
+// ['pagepal.settings']: classes = [{name, url, secret}, …] (every class on
+// this device; shared iPads serve several) and teacher = the class used last
+// (what older versions read). Both apps are on
 // https://evandevon.github.io, so in the same browser (Safari tabs) they
 // share it: connect in either app and both can send. Apps added to the Home
 // Screen each have their own storage, so there it must be done in each.
@@ -6439,22 +6448,63 @@ function readPagePalSettings() {
   }
 }
 
-function getTeacher() {
-  const t = readPagePalSettings().teacher;
-  if (!t || typeof t !== 'object' || !isInboxUrl(t.url) || !t.secret) return null;
-  return { name: String(t.name || 'my teacher').slice(0, 80), url: t.url, secret: String(t.secret) };
+// ── classes.js (same logic as PagePal's and Classroom Inbox's js/classes.js) ──
+// A class is known by its inbox address plus its name: one inbox can serve
+// several classes.
+const classKey = c => (c ? c.url + '\n' + c.name : '');
+const isClass = c => !!(c && typeof c.name === 'string' && c.name && typeof c.url === 'string' && c.url && typeof c.secret === 'string' && c.secret);
+const tidyClass = c => ({ name: c.name, url: c.url, secret: c.secret });
+
+function classesIn(settings) {
+  const list = Array.isArray(settings && settings.classes) ? settings.classes.filter(isClass).map(tidyClass) : [];
+  const last = settings && settings.teacher;
+  if (isClass(last) && !list.some(c => classKey(c) === classKey(last))) list.unshift(tidyClass(last));
+  return list;
 }
 
-/** Save (or clear, with null) the connection, keeping all of PagePal's other settings. */
-function setTeacher(teacher) {
+function addingClass(settings, cls) {
+  const c = tidyClass(cls);
+  const list = classesIn(settings);
+  const i = list.findIndex(x => classKey(x) === classKey(c));
+  if (i >= 0) list[i] = c; else list.push(c);
+  return { classes: list, teacher: c };
+}
+
+function removingClass(settings, key) {
+  const list = classesIn(settings).filter(c => classKey(c) !== key);
+  const last = settings && settings.teacher;
+  const teacher = last && classKey(last) !== key && isClass(last) ? tidyClass(last) : (list[list.length - 1] || null);
+  return { classes: list, teacher };
+}
+
+/** Every class on this device (only real inbox addresses). */
+function getClasses() {
+  return classesIn(readPagePalSettings()).filter(c => isInboxUrl(c.url));
+}
+
+/** Save class-list changes, keeping all of PagePal's other settings. */
+function saveClassChanges(changes) {
   const s = readPagePalSettings();
-  s.teacher = teacher;
+  Object.assign(s, changes);
   try {
     localStorage.setItem(PAGEPAL_SETTINGS_KEY, JSON.stringify(s));
     return true;
   } catch (e) {
     return false;
   }
+}
+
+// The class chosen for this session's sends ('' = not chosen yet). With
+// several classes the student must choose; it's never guessed.
+let sendClassKey = '';
+function chooseSendClass(key) {
+  sendClassKey = key;
+  renderTeacher();
+}
+function sendClass() {
+  const classes = getClasses();
+  if (classes.length === 1) return classes[0];
+  return classes.find(c => classKey(c) === sendClassKey) || null;
 }
 
 // ── send.js ──
@@ -6513,23 +6563,60 @@ const INBOX_ERRORS = {
   'bad-request': 'Your teacher’s inbox didn’t understand the message. Tell your teacher.',
   'old-inbox': 'Your teacher needs to update their Classroom Inbox script before Word Helper can send work. Tell your teacher.',
   server: 'Your teacher’s inbox had a problem. Tell your teacher.',
+  paused: 'Your teacher’s inbox is turned off right now. Tell your teacher.',
 };
 const inboxError = code => INBOX_ERRORS[code] || 'Couldn’t send. Tell your teacher.';
 
 // ── Showing the connection ──
 function renderTeacher() {
-  const t = getTeacher();
+  const classes = getClasses();
   const status = document.getElementById('teacher-status');
+  const list = document.getElementById('class-list');
   const connectBtn = document.getElementById('connect-teacher-btn');
-  const disconnectBtn = document.getElementById('disconnect-teacher-btn');
   const sendBtn = document.getElementById('send-teacher-btn');
-  status.textContent = t ? 'Sending work to ' + t.name : 'Not connected';
-  connectBtn.innerHTML = t ? '&#128247; Scan a new class QR code' : '&#128247; Connect to my teacher';
-  disconnectBtn.hidden = !t;
-  sendBtn.hidden = !t;
-  if (t) sendBtn.textContent = '📤 Send to ' + t.name;
+  const picker = document.getElementById('send-class');
+
+  // Settings: each class, with Remove
+  status.hidden = classes.length > 0;
+  list.innerHTML = '';
+  classes.forEach(c => {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    name.className = 'class-name';
+    name.textContent = c.name;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn btn-red';
+    del.textContent = 'Remove';
+    del.setAttribute('aria-label', 'Remove ' + c.name);
+    del.onclick = () => removeClass(c);
+    li.append(name, del);
+    list.append(li);
+  });
+  connectBtn.innerHTML = classes.length ? '&#128247; Add another class' : '&#128247; Add a class';
+
+  // Sending: one class → "Send to …"; several → choose first
+  if (!classes.some(c => classKey(c) === sendClassKey)) sendClassKey = '';
+  sendBtn.hidden = !classes.length;
+  picker.hidden = classes.length < 2;
+  if (classes.length >= 2) {
+    picker.innerHTML = '';
+    const blank = document.createElement('option');
+    blank.value = '';
+    blank.textContent = 'Choose your class…';
+    picker.append(blank);
+    classes.forEach(c => {
+      const o = document.createElement('option');
+      o.value = classKey(c);
+      o.textContent = c.name;
+      picker.append(o);
+    });
+    picker.value = sendClassKey;
+  }
+  const cls = sendClass();
+  sendBtn.textContent = '📤 Send to ' + (cls ? cls.name : 'teacher');
 }
-// PagePal connecting or disconnecting in another tab updates this one.
+// PagePal or the Classroom Inbox join page changing the classes in another tab updates this one.
 window.addEventListener('storage', e => { if (e.key === PAGEPAL_SETTINGS_KEY || e.key === null) renderTeacher(); });
 
 // ── Connecting ──
@@ -6540,7 +6627,12 @@ async function connectTeacher(code) {
     showToast('That class QR code has expired. Ask your teacher for a new one.');
     return false;
   }
-  if (!confirm('Send your work to ' + code.name + '?\n\nOnly say yes to a QR code your teacher gave you.')) return false;
+  const have = getClasses();
+  const already = have.some(c => c.url === code.url && c.name === code.name);
+  const ask = have.length && !already
+    ? 'Add ' + code.name + ' to this device’s classes?\n\nIt keeps ' + have.map(c => c.name).join(', ') + ' too. Only say yes to a QR code or link your teacher gave you.'
+    : 'Send your work to ' + code.name + '?\n\nOnly say yes to a QR code or link your teacher gave you.';
+  if (!confirm(ask)) return false;
   let saved;
   if (code.join) {
     teacherBusy = true;
@@ -6555,9 +6647,11 @@ async function connectTeacher(code) {
   } else {
     saved = { name: code.name, url: code.url, secret: code.secret }; // older code: no join step
   }
-  if (!setTeacher(saved)) { showToast('Couldn’t save the connection on this device.'); return false; }
+  if (!saveClassChanges(addingClass(readPagePalSettings(), saved))) { showToast('Couldn’t save the class on this device.'); return false; }
   renderTeacher();
-  showToast('Connected. Your work will go to ' + saved.name + '.');
+  showToast(getClasses().length > 1
+    ? 'Added ' + saved.name + '. When you send work, choose your class.'
+    : 'Connected. Your work will go to ' + saved.name + '.');
   return true;
 }
 
@@ -6571,9 +6665,9 @@ function handleTeacherLinkText(text) {
   return connectTeacher(code);
 }
 
-function disconnectTeacher() {
-  if (!confirm('Stop sending work to this teacher?\n\nThis also disconnects PagePal in this browser.')) return;
-  setTeacher(null);
+function removeClass(c) {
+  if (!confirm('Remove ' + c.name + ' from this device?\n\nWork can’t be sent to ' + c.name + ' from here (or from PagePal in this browser) until its class QR code or link is added again.')) return;
+  saveClassChanges(removingClass(readPagePalSettings(), classKey(c)));
   renderTeacher();
 }
 
@@ -6759,8 +6853,9 @@ function teacherStats(answer) {
 }
 
 async function sendToTeacher() {
-  const teacher = getTeacher();
-  if (!teacher) { renderTeacher(); showToast('Connect to your teacher first: Settings › Connect to my teacher.'); return false; }
+  if (!getClasses().length) { renderTeacher(); showToast('Add your class first: Settings › Add a class.'); return false; }
+  const teacher = sendClass();
+  if (!teacher) { showToast('Choose your class first.'); document.getElementById('send-class').focus(); return false; }
   if (teacherBusy) return false;
   const nameEl = document.getElementById('sname');
   const student = nameEl.value.trim().slice(0, 80);
@@ -6787,6 +6882,9 @@ async function sendToTeacher() {
   });
   teacherBusy = false; btn.disabled = false; btn.textContent = label;
   if (result.ok) {
+    sendClassKey = classKey(teacher);       // keep it for this session
+    saveClassChanges({ teacher });          // the class used last
+    renderTeacher();
     showToast('Sent to ' + teacher.name + ' ✓');
     return true;
   }
