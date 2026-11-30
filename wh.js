@@ -6079,9 +6079,9 @@ if (micBtn) {
 //   js/qr-scan.js  makeDetector, scanQr
 //
 // The connection is stored where PagePal keeps it, localStorage
-// ['pagepal.settings']: classes = [{name, url, secret}, …] (every class on
-// this device; shared iPads serve several) and teacher = the class used last
-// (what older versions read). Both apps are on
+// ['pagepal.settings']: memberships = the class codes this device joined
+// with, each with its current list of classes (see the classes.js section
+// below), and lastClass = the class used last. Both apps are on
 // https://evandevon.github.io, so in the same browser (Safari tabs) they
 // share it: connect in either app and both can send. Apps added to the Home
 // Screen each have their own storage, so there it must be done in each.
@@ -6138,40 +6138,78 @@ function readPagePalSettings() {
 }
 
 // ── classes.js (same logic as PagePal's and Classroom Inbox's js/classes.js) ──
-// A class is known by its inbox address plus its name: one inbox can serve
-// several classes.
-const classKey = c => (c ? c.url + '\n' + c.name : '');
-const isClass = c => !!(c && typeof c.name === 'string' && c.name && typeof c.url === 'string' && c.url && typeof c.secret === 'string' && c.secret);
-const tidyClass = c => ({ name: c.name, url: c.url, secret: c.secret });
+// An iPad joins with class codes. Each one it joined with is a "membership":
+// {url, secret, scope, label, classes: [{id, name}], checked, stale?}. scope
+// says what the code covers ('all', 'group:<name>' or 'class:<id>'); classes
+// is the list the inbox gave last time, asked for again before sending, so
+// classes the teacher adds or removes in their sheet appear or go.
+const FRESH_FOR = 60 * 1000;
+const isScope = s => /^(all|group:.{0,60}|class:c[0-9a-f]{8})$/.test(String(s || ''));
+const isClassItem = c => !!(c && /^c[0-9a-f]{8}$/.test(String(c.id)) && typeof c.name === 'string' && c.name);
+const membershipKey = m => (m ? m.url + '\n' + m.scope : '');
+const classKey = c => (c ? c.url + '\n' + c.id : '');
+
+function tidyMembership(m) {
+  if (!m || !isInboxUrl(m.url) || typeof m.secret !== 'string' || !m.secret || !isScope(m.scope)) return null;
+  const t = {
+    url: m.url, secret: m.secret, scope: m.scope,
+    label: String(m.label || 'My class').slice(0, 90),
+    classes: (Array.isArray(m.classes) ? m.classes : []).filter(isClassItem).slice(0, 200)
+      .map(c => ({ id: String(c.id), name: String(c.name).slice(0, 100) })),
+    checked: Number(m.checked) || 0,
+  };
+  if (m.stale) t.stale = true;
+  return t;
+}
+
+function membershipsIn(settings) {
+  const list = Array.isArray(settings && settings.memberships) ? settings.memberships : [];
+  const out = [];
+  list.forEach(m => {
+    const t = tidyMembership(m);
+    if (t && !out.some(x => membershipKey(x) === membershipKey(t))) out.push(t);
+  });
+  return out;
+}
 
 function classesIn(settings) {
-  const list = Array.isArray(settings && settings.classes) ? settings.classes.filter(isClass).map(tidyClass) : [];
-  const last = settings && settings.teacher;
-  if (isClass(last) && !list.some(c => classKey(c) === classKey(last))) list.unshift(tidyClass(last));
-  return list;
+  const out = [];
+  membershipsIn(settings).forEach(m => {
+    if (m.stale) return;
+    m.classes.forEach(c => {
+      const cls = { url: m.url, secret: m.secret, id: c.id, name: c.name };
+      if (!out.some(x => classKey(x) === classKey(cls))) out.push(cls);
+    });
+  });
+  return out;
 }
 
-function addingClass(settings, cls) {
-  const c = tidyClass(cls);
-  const list = classesIn(settings);
-  const i = list.findIndex(x => classKey(x) === classKey(c));
-  if (i >= 0) list[i] = c; else list.push(c);
-  return { classes: list, teacher: c };
+function addingMembership(settings, m) {
+  const t = tidyMembership(Object.assign({}, m, { checked: Date.now(), stale: false }));
+  const list = membershipsIn(settings).map(x => (x.url === t.url ? tidyMembership(Object.assign({}, x, { secret: t.secret, stale: false })) : x));
+  const i = list.findIndex(x => membershipKey(x) === membershipKey(t));
+  if (i >= 0) list[i] = t; else list.push(t);
+  const only = t.classes.length === 1 ? classKey({ url: t.url, id: t.classes[0].id }) : settings && settings.lastClass;
+  return { memberships: list, lastClass: only || '', classes: [], teacher: null };
 }
 
-function removingClass(settings, key) {
-  const list = classesIn(settings).filter(c => classKey(c) !== key);
-  const last = settings && settings.teacher;
-  const teacher = last && classKey(last) !== key && isClass(last) ? tidyClass(last) : (list[list.length - 1] || null);
-  return { classes: list, teacher };
+function removingMembership(settings, key) {
+  return { memberships: membershipsIn(settings).filter(m => membershipKey(m) !== key) };
 }
 
-/** Every class on this device (only real inbox addresses). */
+function describeMembership(m) {
+  if (m.stale) return m.label + ' · disconnected: scan a new class code';
+  if (m.scope.indexOf('class:') === 0) return m.classes[0] ? m.classes[0].name : m.label + ' · removed by your teacher';
+  const n = m.classes.length;
+  return m.label + ' · ' + (n === 0 ? 'no classes yet' : n === 1 ? '1 class' : n + ' classes');
+}
+
+/** Every class this device can send to. */
 function getClasses() {
-  return classesIn(readPagePalSettings()).filter(c => isInboxUrl(c.url));
+  return classesIn(readPagePalSettings());
 }
 
-/** Save class-list changes, keeping all of PagePal's other settings. */
+/** Save changes to the shared settings, keeping all of PagePal's other settings. */
 function saveClassChanges(changes) {
   const s = readPagePalSettings();
   Object.assign(s, changes);
@@ -6181,6 +6219,35 @@ function saveClassChanges(changes) {
   } catch (e) {
     return false;
   }
+}
+
+/** Ask each inbox for its classes again (at most once a minute unless forced). */
+let refreshingClasses = null;
+function refreshClassLists(force) {
+  if (refreshingClasses) return refreshingClasses;
+  refreshingClasses = (async () => {
+    try {
+      const now = Date.now();
+      const due = membershipsIn(readPagePalSettings()).filter(m => !m.stale && (force || now - m.checked > FRESH_FOR));
+      if (!due.length) return;
+      const replies = await Promise.all(due.map(m => postJson(m.url, { action: 'classes', secret: m.secret, scope: m.scope })));
+      let changed = false;
+      const list = membershipsIn(readPagePalSettings()).map(m => {
+        const i = due.findIndex(d => membershipKey(d) === membershipKey(m));
+        if (i < 0) return m;
+        const r = replies[i];
+        if (r && r.ok && Array.isArray(r.classes)) { changed = true; return tidyMembership(Object.assign({}, m, { classes: r.classes, label: r.label || m.label, checked: now, stale: false })); }
+        if (r && r.error === 'wrong-code') { changed = true; return Object.assign({}, m, { stale: true }); }
+        return m;
+      });
+      if (changed) { saveClassChanges({ memberships: list }); renderTeacher(); }
+    } catch (e) {
+      console.warn('Could not check the class list', e);
+    } finally {
+      refreshingClasses = null;
+    }
+  })();
+  return refreshingClasses;
 }
 
 // This browser's random ID (same as PagePal's js/classes.js deviceId). The
@@ -6255,7 +6322,8 @@ async function inboxTakesWordHelper(url) {
 }
 
 const INBOX_ERRORS = {
-  'wrong-code': 'Your teacher’s class QR code has changed. Scan the new one (Settings › Connect to my teacher).',
+  'wrong-code': 'This device has been disconnected from your teacher’s inbox. Scan a new class QR code (Settings › Add a class).',
+  'no-class': 'That class isn’t in your teacher’s inbox any more. Choose another class, or ask your teacher.',
   'expired-join': 'That class QR code has expired. Ask your teacher for a new one.',
   busy: 'Your teacher’s inbox is very busy right now. Wait a minute and try again.',
   'too-big': 'This writing is too big to send.',
@@ -6273,30 +6341,38 @@ const inboxError = code => INBOX_ERRORS[code] || 'Couldn’t send. Tell your tea
 // ── Showing the connection ──
 function renderTeacher() {
   const classes = getClasses();
+  const memberships = membershipsIn(readPagePalSettings());
   const status = document.getElementById('teacher-status');
   const list = document.getElementById('class-list');
   const connectBtn = document.getElementById('connect-teacher-btn');
   const sendBtn = document.getElementById('send-teacher-btn');
   const picker = document.getElementById('send-class');
 
-  // Settings: each class, with Remove
-  status.hidden = classes.length > 0;
+  // Settings: each class code joined, with its classes and Remove
+  status.hidden = memberships.length > 0;
   list.innerHTML = '';
-  classes.forEach(c => {
+  memberships.forEach(m => {
     const li = document.createElement('li');
     const name = document.createElement('span');
     name.className = 'class-name';
-    name.textContent = c.name;
+    const what = describeMembership(m);
+    name.textContent = what;
+    if (m.scope.indexOf('class:') !== 0 && m.classes.length && !m.stale) {
+      const names = document.createElement('small');
+      names.className = 'class-names';
+      names.textContent = m.classes.map(c => c.name).join(', ');
+      name.append(document.createElement('br'), names);
+    }
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'btn btn-red';
     del.textContent = 'Remove';
-    del.setAttribute('aria-label', 'Remove ' + c.name);
-    del.onclick = () => removeClass(c);
+    del.setAttribute('aria-label', 'Remove ' + what);
+    del.onclick = () => removeClass(m, what);
     li.append(name, del);
     list.append(li);
   });
-  connectBtn.innerHTML = classes.length ? '&#128247; Add another class' : '&#128247; Add a class';
+  connectBtn.innerHTML = memberships.length ? '&#128247; Add another class' : '&#128247; Add a class';
 
   // Sending: one class → "Send to …"; several → choose first
   if (!classes.some(c => classKey(c) === sendClassKey)) sendClassKey = '';
@@ -6326,35 +6402,32 @@ window.addEventListener('storage', e => { if (e.key === PAGEPAL_SETTINGS_KEY || 
 let teacherBusy = false;
 
 async function connectTeacher(code) {
-  if (code.join && code.expires && Date.now() > code.expires) {
+  // Older links carry a key instead of a join code: inboxes from version 8 don't take those.
+  if (!code.join || (code.expires && Date.now() > code.expires)) {
     showToast('That class QR code has expired. Ask your teacher for a new one.');
     return false;
   }
   const have = getClasses();
-  const already = have.some(c => c.url === code.url && c.name === code.name);
-  const ask = have.length && !already
-    ? 'Add ' + code.name + ' to this device’s classes?\n\nIt keeps ' + have.map(c => c.name).join(', ') + ' too. Only say yes to a QR code or link your teacher gave you.'
-    : 'Send your work to ' + code.name + '?\n\nOnly say yes to a QR code or link your teacher gave you.';
+  const ask = 'Connect this device to ' + code.name + '?\n\n' +
+    (have.length ? 'It keeps ' + have.map(c => c.name).join(', ') + ' too. ' : '') +
+    'Only say yes to a QR code or link your teacher gave you.';
   if (!confirm(ask)) return false;
-  let saved;
-  if (code.join) {
-    teacherBusy = true;
-    showToast('Connecting to your teacher…');
-    const result = await joinInbox(code.url, code.join);
-    teacherBusy = false;
-    if (!result.ok || !result.key) {
-      showToast(result.ok ? INBOX_ERRORS['bad-reply'] : inboxError(result.error));
-      return false;
-    }
-    saved = { name: code.name, url: code.url, secret: String(result.key) };
-  } else {
-    saved = { name: code.name, url: code.url, secret: code.secret }; // older code: no join step
+  teacherBusy = true;
+  showToast('Connecting to your teacher…');
+  const result = await joinInbox(code.url, code.join);
+  teacherBusy = false;
+  if (!result.ok || !result.key || !result.scope) {
+    showToast(result.ok ? INBOX_ERRORS['bad-reply'] : inboxError(result.error));
+    return false;
   }
-  if (!saveClassChanges(addingClass(readPagePalSettings(), saved))) { showToast('Couldn’t save the class on this device.'); return false; }
+  const classes = Array.isArray(result.classes) ? result.classes : [];
+  const saved = { url: code.url, secret: String(result.key), scope: String(result.scope), label: String(result.label || code.name), classes };
+  if (!tidyMembership(saved) || !saveClassChanges(addingMembership(readPagePalSettings(), saved))) { showToast('Couldn’t save the class on this device.'); return false; }
   renderTeacher();
-  showToast(getClasses().length > 1
-    ? 'Added ' + saved.name + '. When you send work, choose your class.'
-    : 'Connected. Your work will go to ' + saved.name + '.');
+  const count = getClasses().length;
+  showToast(!classes.length ? 'Connected. Your teacher hasn’t added any classes to this code yet.'
+    : count > 1 ? 'Connected. When you send work, choose your class.'
+      : 'Connected. Your work will go to ' + classes[0].name + '.');
   return true;
 }
 
@@ -6368,9 +6441,9 @@ function handleTeacherLinkText(text) {
   return connectTeacher(code);
 }
 
-function removeClass(c) {
-  if (!confirm('Remove ' + c.name + ' from this device?\n\nWork can’t be sent to ' + c.name + ' from here (or from PagePal in this browser) until its class QR code or link is added again.')) return;
-  saveClassChanges(removingClass(readPagePalSettings(), classKey(c)));
+function removeClass(m, what) {
+  if (!confirm('Remove ' + what + ' from this device?\n\nWork can’t be sent to these classes from here (or from PagePal in this browser) until their class QR code or link is added again.')) return;
+  saveClassChanges(removingMembership(readPagePalSettings(), membershipKey(m)));
   renderTeacher();
 }
 
@@ -6578,6 +6651,7 @@ async function sendToTeacher() {
   }
   const result = await postToInbox(teacher, {
     student,
+    classId: teacher.id,
     className: teacher.name,
     sentAt: new Date().toISOString(),
     answer,
@@ -6586,12 +6660,13 @@ async function sendToTeacher() {
   });
   teacherBusy = false; btn.disabled = false; btn.textContent = label;
   if (result.ok) {
-    sendClassKey = classKey(teacher);       // keep it for this session
-    saveClassChanges({ teacher });          // the class used last
+    sendClassKey = classKey(teacher);                 // keep it for this session
+    saveClassChanges({ lastClass: classKey(teacher) }); // the class used last
     renderTeacher();
     showToast('Sent to ' + teacher.name + ' ✓');
     return true;
   }
+  if (result.error === 'no-class' || result.error === 'wrong-code') refreshClassLists(true);
   showToast(inboxError(result.error));
   return false;
 }
@@ -6599,6 +6674,9 @@ async function sendToTeacher() {
 // Show the saved connection, then handle a class link opened straight in
 // Word Helper (…/Word_Helper/?teacher=CODE), taking it out of the address.
 renderTeacher();
+refreshClassLists();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshClassLists(); });
+document.getElementById('send-class').addEventListener('focus', () => refreshClassLists());
 document.getElementById('online-lookups').checked = onlineLookups;
 (function connectFromAddress() {
   const params = new URLSearchParams(location.search);
